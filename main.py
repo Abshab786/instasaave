@@ -3,9 +3,9 @@ import re
 import math
 import logging
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel
 import yt_dlp
 
 # Configure Logging
@@ -18,11 +18,11 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Enable CORS for all origins so instantsave.online and local frontend can interact seamlessly
+# Enable CORS for all origins without credentials flag (required for wildcard origin in browsers)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -99,12 +99,13 @@ def build_yt_dlp_opts() -> Dict[str, Any]:
         'extract_flat': False,
         'format': 'best',
         'nocheckcertificate': True,
-        'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'geo_bypass': True,
+        'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
     }
 
     # Check for optional cookies file (cookies.txt in root directory or custom env path)
     cookies_path = os.getenv("COOKIES_FILE", "cookies.txt")
-    if os.path.exists(cookies_path):
+    if os.path.exists(cookies_path) and os.path.getsize(cookies_path) > 10:
         opts['cookiefile'] = cookies_path
         logger.info(f"Loaded cookies from {cookies_path}")
 
@@ -118,11 +119,16 @@ def health_check():
         "version": "1.0.0"
     }
 
-@app.post("/api/extract", response_model=ExtractResponse)
-def extract_video(req: ExtractRequest):
-    raw_url = req.url.strip()
+def process_extraction(raw_url: str) -> ExtractResponse:
+    raw_url = raw_url.strip()
     if not raw_url:
-        raise HTTPException(status_code=400, detail="URL cannot be empty.")
+        return ExtractResponse(
+            success=False,
+            title="",
+            platform="Video",
+            downloads=[],
+            message="Please provide a valid video URL."
+        )
 
     logger.info(f"Extracting video for URL: {raw_url}")
     ydl_opts = build_yt_dlp_opts()
@@ -132,24 +138,29 @@ def extract_video(req: ExtractRequest):
             info = ydl.extract_info(raw_url, download=False)
 
         if not info:
-            raise HTTPException(status_code=400, detail="Unable to extract video information from the provided URL.")
+            return ExtractResponse(
+                success=False,
+                title="",
+                platform=detect_platform(raw_url),
+                downloads=[],
+                message="Unable to extract video details. Please verify the URL."
+            )
 
-        title = info.get('title') or info.get('description') or "Video Download"
-        thumbnail = info.get('thumbnail')
-        duration_str = format_duration(info.get('duration'))
+        # Handle direct entries or playlist/multi-item entries
+        entries = info.get('entries')
+        main_entry = entries[0] if entries and len(entries) > 0 else info
+
+        title = main_entry.get('title') or info.get('title') or "InstantSave Video"
+        thumbnail = main_entry.get('thumbnail') or info.get('thumbnail')
+        duration_str = format_duration(main_entry.get('duration') or info.get('duration'))
         platform = detect_platform(raw_url, info.get('extractor_key'))
 
         downloads: List[DownloadOption] = []
         seen_urls = set()
 
-        # Handle direct entries or playlist/multi-item entries
-        entries = info.get('entries', [info])
-        main_entry = entries[0] if entries else info
-
-        # Extract direct media URLs
         formats = main_entry.get('formats', [])
 
-        # If direct single media URL exists on entry level
+        # If formats is empty, check direct url
         if not formats and main_entry.get('url'):
             formats = [{
                 'url': main_entry.get('url'),
@@ -158,20 +169,18 @@ def extract_video(req: ExtractRequest):
                 'filesize': main_entry.get('filesize')
             }]
 
-        # Filter and organize formats (prefer video with audio or highest quality)
         for fmt in formats:
             stream_url = fmt.get('url')
             if not stream_url or stream_url in seen_urls:
                 continue
 
-            # Skip m3u8 manifests unless no other options exist
+            # Prefer http / https direct stream URLs over m3u8 if possible
             ext = fmt.get('ext', 'mp4')
             height = fmt.get('height')
             format_note = fmt.get('format_note') or ''
             vcodec = fmt.get('vcodec', '')
             acodec = fmt.get('acodec', '')
 
-            # Labeling quality
             quality_label = "HD Video"
             if height:
                 if height >= 1080:
@@ -197,7 +206,7 @@ def extract_video(req: ExtractRequest):
             ))
             seen_urls.add(stream_url)
 
-        # Fallback if no specific formats list produced valid URLs
+        # Fallback single format
         if not downloads and main_entry.get('url'):
             downloads.append(DownloadOption(
                 quality="Standard Quality",
@@ -207,7 +216,6 @@ def extract_video(req: ExtractRequest):
                 size=format_bytes(main_entry.get('filesize'))
             ))
 
-        # Sort downloads so highest quality HD appears at top, audio at bottom
         downloads.reverse()
 
         return ExtractResponse(
@@ -216,7 +224,7 @@ def extract_video(req: ExtractRequest):
             thumbnail=thumbnail,
             duration=duration_str,
             platform=platform,
-            downloads=downloads[:5] # Top 5 best quality options
+            downloads=downloads[:6]
         )
 
     except yt_dlp.utils.DownloadError as e:
@@ -225,9 +233,9 @@ def extract_video(req: ExtractRequest):
         if "Private video" in error_msg:
             msg = "This video is private and cannot be downloaded."
         elif "login" in error_msg.lower():
-            msg = "This platform requires authentication to view this video."
+            msg = "This platform requires authentication to view this content."
         else:
-            msg = "Unable to download this video. Please verify the URL is public and correct."
+            msg = "Unable to process this link. Please check if the video is public."
         return ExtractResponse(
             success=False,
             title="",
@@ -242,8 +250,18 @@ def extract_video(req: ExtractRequest):
             title="",
             platform=detect_platform(raw_url),
             downloads=[],
-            message="An internal server error occurred while processing your request."
+            message="An unexpected server error occurred while processing the video URL."
         )
+
+# Support POST request
+@app.post("/api/extract", response_model=ExtractResponse)
+def extract_video_post(req: ExtractRequest):
+    return process_extraction(req.url)
+
+# Support GET request
+@app.get("/api/extract", response_model=ExtractResponse)
+def extract_video_get(url: str = Query(..., description="Video URL to extract")):
+    return process_extraction(url)
 
 if __name__ == "__main__":
     import uvicorn
