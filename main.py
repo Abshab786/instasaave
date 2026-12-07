@@ -2,9 +2,12 @@ import os
 import re
 import math
 import logging
+import urllib.request
+import urllib.parse
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, RedirectResponse
 from pydantic import BaseModel
 import yt_dlp
 
@@ -119,6 +122,49 @@ def health_check():
         "version": "1.0.0"
     }
 
+@app.get("/api/proxy")
+def proxy_download(url: str = Query(..., description="CDN Video URL"), filename: str = Query("video.mp4", description="Output Filename")):
+    raw_cdn_url = url.strip()
+    if not raw_cdn_url:
+        raise HTTPException(status_code=400, detail="URL parameter is required")
+
+    safe_name = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', filename)
+    if not any(safe_name.endswith(ext) for ext in ['.mp4', '.mp3', '.webm', '.m4a', '.jpg', '.png']):
+        safe_name += '.mp4'
+
+    try:
+        req = urllib.request.Request(
+            raw_cdn_url,
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+                'Accept': '*/*'
+            }
+        )
+        remote_resp = urllib.request.urlopen(req, timeout=35)
+        content_type = remote_resp.headers.get('Content-Type', 'video/mp4')
+
+        def stream_chunks():
+            while True:
+                chunk = remote_resp.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+
+        headers = {
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Disposition"
+        }
+
+        return StreamingResponse(
+            stream_chunks(),
+            media_type=content_type,
+            headers=headers
+        )
+    except Exception as e:
+        logger.error(f"Proxy stream error: {str(e)}")
+        return RedirectResponse(url=raw_cdn_url)
+
 def process_extraction(raw_url: str) -> ExtractResponse:
     raw_url = raw_url.strip()
     if not raw_url:
@@ -146,7 +192,6 @@ def process_extraction(raw_url: str) -> ExtractResponse:
                 message="Unable to extract video details. Please verify the URL."
             )
 
-        # Handle direct entries or playlist/multi-item entries
         entries = info.get('entries')
         main_entry = entries[0] if entries and len(entries) > 0 else info
 
@@ -160,7 +205,6 @@ def process_extraction(raw_url: str) -> ExtractResponse:
 
         formats = main_entry.get('formats', [])
 
-        # If formats is empty, check direct url
         if not formats and main_entry.get('url'):
             formats = [{
                 'url': main_entry.get('url'),
@@ -174,7 +218,6 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             if not stream_url or stream_url in seen_urls:
                 continue
 
-            # Prefer http / https direct stream URLs over m3u8 if possible
             ext = fmt.get('ext', 'mp4')
             height = fmt.get('height')
             format_note = fmt.get('format_note') or ''
@@ -206,7 +249,6 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             ))
             seen_urls.add(stream_url)
 
-        # Fallback single format
         if not downloads and main_entry.get('url'):
             downloads.append(DownloadOption(
                 quality="Standard Quality",
