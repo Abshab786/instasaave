@@ -200,8 +200,10 @@ def process_extraction(raw_url: str) -> ExtractResponse:
         duration_str = format_duration(main_entry.get('duration') or info.get('duration'))
         platform = detect_platform(raw_url, info.get('extractor_key'))
 
-        downloads: List[DownloadOption] = []
         seen_urls = set()
+        combined_downloads: List[DownloadOption] = []
+        audio_downloads: List[DownloadOption] = []
+        video_only_downloads: List[DownloadOption] = []
 
         formats = main_entry.get('formats', [])
 
@@ -210,6 +212,8 @@ def process_extraction(raw_url: str) -> ExtractResponse:
                 'url': main_entry.get('url'),
                 'ext': main_entry.get('ext', 'mp4'),
                 'format_note': 'Direct HD',
+                'vcodec': 'h264',
+                'acodec': 'aac',
                 'filesize': main_entry.get('filesize')
             }]
 
@@ -224,41 +228,71 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             vcodec = fmt.get('vcodec', '')
             acodec = fmt.get('acodec', '')
 
-            quality_label = "HD Video"
+            has_video = bool(vcodec and vcodec != 'none')
+            has_audio = bool(acodec and acodec != 'none')
+
+            # Build resolution / quality label
             if height:
                 if height >= 1080:
-                    quality_label = f"{height}p Full HD"
+                    res_label = f"{height}p Full HD"
                 elif height >= 720:
-                    quality_label = f"{height}p HD"
+                    res_label = f"{height}p HD"
                 else:
-                    quality_label = f"{height}p SD"
+                    res_label = f"{height}p SD"
             elif format_note:
-                quality_label = format_note
-
-            if vcodec == 'none' and acodec != 'none':
-                quality_label = "Audio Only (MP3/M4A)"
+                res_label = format_note
+            else:
+                res_label = "HD Video"
 
             size_str = format_bytes(fmt.get('filesize') or fmt.get('filesize_approx'))
 
-            downloads.append(DownloadOption(
-                quality=quality_label,
-                ext=ext,
-                format=ext.upper(),
-                url=stream_url,
-                size=size_str
-            ))
+            if has_video and has_audio:
+                # 🔊 FULL VIDEO WITH WORKING AUDIO (Top Priority)
+                quality_label = f"{res_label} (With Audio)"
+                combined_downloads.append(DownloadOption(
+                    quality=quality_label,
+                    ext=ext,
+                    format=ext.upper(),
+                    url=stream_url,
+                    size=size_str
+                ))
+            elif not has_video and has_audio:
+                # 🎵 AUDIO ONLY
+                audio_downloads.append(DownloadOption(
+                    quality="Audio MP3 / M4A (Full Sound)",
+                    ext=ext if ext in ['mp3', 'm4a', 'aac'] else 'mp3',
+                    format="MP3",
+                    url=stream_url,
+                    size=size_str
+                ))
+            elif has_video and not has_audio:
+                # 🔇 VIDEO ONLY (NO AUDIO STREAM ON CDN)
+                video_only_downloads.append(DownloadOption(
+                    quality=f"{res_label} (Video Only - No Sound)",
+                    ext=ext,
+                    format=ext.upper(),
+                    url=stream_url,
+                    size=size_str
+                ))
+
             seen_urls.add(stream_url)
 
-        if not downloads and main_entry.get('url'):
-            downloads.append(DownloadOption(
-                quality="Standard Quality",
+        combined_downloads.reverse()
+        audio_downloads.reverse()
+        video_only_downloads.reverse()
+
+        # Combine: Video+Audio options FIRST, then Audio MP3, then Silent Video options
+        final_downloads = combined_downloads + audio_downloads[:1] + video_only_downloads
+
+        # Fallback if empty
+        if not final_downloads and main_entry.get('url'):
+            final_downloads.append(DownloadOption(
+                quality="Standard Video (With Audio)",
                 ext=main_entry.get('ext', 'mp4'),
                 format=(main_entry.get('ext') or 'MP4').upper(),
                 url=main_entry.get('url'),
                 size=format_bytes(main_entry.get('filesize'))
             ))
-
-        downloads.reverse()
 
         return ExtractResponse(
             success=True,
@@ -266,7 +300,7 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             thumbnail=thumbnail,
             duration=duration_str,
             platform=platform,
-            downloads=downloads[:6]
+            downloads=final_downloads[:8] # Top 8 quality options
         )
 
     except yt_dlp.utils.DownloadError as e:
