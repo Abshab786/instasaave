@@ -1,6 +1,7 @@
 import os
 import re
 import math
+import time
 import logging
 import urllib.request
 import urllib.parse
@@ -14,6 +15,11 @@ import yt_dlp
 # Configure Logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("InstantSave-Backend")
+
+# In-Memory Cache (URL -> {"timestamp": float, "data": ExtractResponse})
+# TTL: 10 Minutes (600 seconds)
+CACHE: Dict[str, Dict[str, Any]] = {}
+CACHE_TTL_SECONDS = 600
 
 app = FastAPI(
     title="InstantSave Video Extraction API",
@@ -99,6 +105,7 @@ def build_yt_dlp_opts() -> Dict[str, Any]:
         'quiet': True,
         'no_warnings': True,
         'skip_download': True,
+        'noplaylist': True,
         'extract_flat': False,
         'format': 'best',
         'nocheckcertificate': True,
@@ -175,6 +182,17 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             downloads=[],
             message="Please provide a valid video URL."
         )
+
+    # In-Memory Cache Lookup (10 Minutes TTL)
+    cache_key = raw_url.lower()
+    now = time.time()
+    if cache_key in CACHE:
+        cached_entry = CACHE[cache_key]
+        if now - cached_entry["timestamp"] < CACHE_TTL_SECONDS:
+            logger.info(f"Returning cached response (<0.1s) for URL: {raw_url}")
+            return cached_entry["data"]
+        else:
+            del CACHE[cache_key]
 
     logger.info(f"Extracting video for URL: {raw_url}")
     ydl_opts = build_yt_dlp_opts()
@@ -294,7 +312,7 @@ def process_extraction(raw_url: str) -> ExtractResponse:
                 size=format_bytes(main_entry.get('filesize'))
             ))
 
-        return ExtractResponse(
+        response = ExtractResponse(
             success=True,
             title=title,
             thumbnail=thumbnail,
@@ -302,6 +320,14 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             platform=platform,
             downloads=final_downloads[:8] # Top 8 quality options
         )
+
+        # Store successful extraction in cache
+        CACHE[cache_key] = {
+            "timestamp": now,
+            "data": response
+        }
+
+        return response
 
     except yt_dlp.utils.DownloadError as e:
         logger.error(f"yt-dlp error: {str(e)}")
