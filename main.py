@@ -2,6 +2,7 @@ import os
 import re
 import math
 import time
+import json
 import logging
 import urllib.request
 import urllib.parse
@@ -110,7 +111,18 @@ def build_yt_dlp_opts() -> Dict[str, Any]:
         'format': 'best',
         'nocheckcertificate': True,
         'geo_bypass': True,
-        'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+        'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Sec-Fetch-Mode': 'navigate',
+        },
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['ios', 'android', 'web']
+            }
+        }
     }
 
     # Check for optional cookies file (cookies.txt in root directory or custom env path)
@@ -143,7 +155,7 @@ def proxy_download(url: str = Query(..., description="CDN Video URL"), filename:
         req = urllib.request.Request(
             raw_cdn_url,
             headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept': '*/*'
             }
         )
@@ -171,6 +183,69 @@ def proxy_download(url: str = Query(..., description="CDN Video URL"), filename:
     except Exception as e:
         logger.error(f"Proxy stream error: {str(e)}")
         return RedirectResponse(url=raw_cdn_url)
+
+def fetch_from_backup_api(raw_url: str) -> Optional[ExtractResponse]:
+    """
+    Backup Fallback Extractor if yt-dlp encounters datacenter/login restrictions
+    """
+    try:
+        logger.info(f"Invoking backend fallback API for URL: {raw_url}")
+        req = urllib.request.Request(
+            "https://api.getrequest.dev/allinone",
+            headers={
+                'url': raw_url,
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+            }
+        )
+        resp = urllib.request.urlopen(req, timeout=12)
+        if resp.status == 200:
+            content = resp.read().decode('utf-8')
+            data = json.loads(content)
+
+            title = data.get('title') or data.get('caption') or "InstantSave Video"
+            thumbnail = data.get('thumbnail') or data.get('cover') or ""
+            duration = data.get('duration') or ""
+            platform = detect_platform(raw_url)
+
+            downloads: List[DownloadOption] = []
+            medias = data.get('medias') or data.get('downloads') or data.get('links') or []
+            if isinstance(medias, list) and len(medias) > 0:
+                for m in medias:
+                    if isinstance(m, dict):
+                        stream_url = m.get('url') or m.get('link') or m.get('src')
+                        if stream_url:
+                            quality = m.get('quality') or m.get('subname') or "HD Video"
+                            ext = m.get('extension') or m.get('ext') or "mp4"
+                            downloads.append(DownloadOption(
+                                quality=quality,
+                                ext=ext,
+                                format=ext.upper(),
+                                url=stream_url,
+                                size=m.get('formattedSize') or m.get('size')
+                            ))
+            elif data.get('url') or data.get('link'):
+                direct_url = data.get('url') or data.get('link')
+                downloads.append(DownloadOption(
+                    quality="Standard HD",
+                    ext="mp4",
+                    format="MP4",
+                    url=direct_url
+                ))
+
+            if downloads:
+                logger.info(f"Backend fallback API succeeded for URL: {raw_url}")
+                return ExtractResponse(
+                    success=True,
+                    title=title,
+                    thumbnail=thumbnail,
+                    duration=format_duration(duration) if isinstance(duration, (int, float)) else str(duration) if duration else None,
+                    platform=platform,
+                    downloads=downloads[:8]
+                )
+    except Exception as fallback_err:
+        logger.error(f"Backend fallback API error: {str(fallback_err)}")
+
+    return None
 
 def process_extraction(raw_url: str) -> ExtractResponse:
     raw_url = raw_url.strip()
@@ -202,6 +277,12 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             info = ydl.extract_info(raw_url, download=False)
 
         if not info:
+            # Try backup fallback if yt-dlp info is empty
+            fallback_res = fetch_from_backup_api(raw_url)
+            if fallback_res:
+                CACHE[cache_key] = {"timestamp": now, "data": fallback_res}
+                return fallback_res
+
             return ExtractResponse(
                 success=False,
                 title="",
@@ -330,7 +411,13 @@ def process_extraction(raw_url: str) -> ExtractResponse:
         return response
 
     except yt_dlp.utils.DownloadError as e:
-        logger.error(f"yt-dlp error: {str(e)}")
+        logger.error(f"yt-dlp error: {str(e)}. Attempting backend fallback API...")
+        # Automatic Backend Fallback on login/datacenter blocks
+        fallback_res = fetch_from_backup_api(raw_url)
+        if fallback_res:
+            CACHE[cache_key] = {"timestamp": now, "data": fallback_res}
+            return fallback_res
+
         error_msg = str(e)
         if "Private video" in error_msg:
             msg = "This video is private and cannot be downloaded."
@@ -346,7 +433,12 @@ def process_extraction(raw_url: str) -> ExtractResponse:
             message=msg
         )
     except Exception as e:
-        logger.error(f"Unexpected error: {str(e)}")
+        logger.error(f"Unexpected error: {str(e)}. Attempting backend fallback API...")
+        fallback_res = fetch_from_backup_api(raw_url)
+        if fallback_res:
+            CACHE[cache_key] = {"timestamp": now, "data": fallback_res}
+            return fallback_res
+
         return ExtractResponse(
             success=False,
             title="",
